@@ -11,15 +11,29 @@ concurrency:
   group: check-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# Проверкам нужно только читать репозиторий.
+# Проверкам нужно читать репозиторий и образ платформы.
 permissions:
   contents: read
+  packages: read
 
 jobs:
   test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Проверки на ${{ matrix.title }}
-    runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Платформа, OneScript и vanessa-runner 2 из образа yellow-hammer/1c-nest.
+    # Шаги идут от root, поэтому vrunner тоже остаётся под root.
+    container:
+      image: ghcr.io/yellow-hammer/1c-nest/vrunner:${{ matrix.platform }}-vrunner2
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      env:
+        ONEC_NEST_AS_OWNER: '0'
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -29,45 +43,37 @@ jobs:
           # собранный .cfe должен применяться и к более старым базам.
           - id: min
             title: 8.3 минимальная
-            series: '8\.3'
-            min_version: "8.3.27"
-            pick: oldest
+            platform: 8.3.27.1508
             build: true
-          # Самая новая доступная. Серии 8.3 и 8.5: пока подписка не отдает
-          # 8.5, берется новейшая 8.3, а как появится - переключится сама.
           - id: latest
-            title: последняя доступная
-            series: '8\.[35]'
-            min_version: "8.3.27"
-            pick: newest
+            title: 8.5 последняя
+            platform: '8.5.1'
             build: false
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - uses: ./.github/actions/setup-onec
+      - name: Проверить версию платформы и vanessa-runner
         env:
-          YARD_RELEASES_USER: ${{ secrets.ONEC_LOGIN }}
-          YARD_RELEASES_PWD: ${{ secrets.ONEC_PASSWORD }}
-          ONEC_SERIES: ${{ matrix.series }}
-          ONEC_MIN_VERSION: ${{ matrix.min_version }}
-          ONEC_PICK: ${{ matrix.pick }}
+          REQUESTED: ${{ matrix.platform }}
+        run: |
+          [[ $ONEC_VERSION == "$REQUESTED" || $ONEC_VERSION == "$REQUESTED".* ]]
+          ibcmd --version
+          vrunner version | grep '^2\.'
 
-      - name: Vanessa-runner
-        run: opm install -l vanessa-runner
-
-      # Версию платформы задает установщик: в env.json она зафиксирована
+      # Версию платформы задаёт образ: в env.json она зафиксирована
       # для локальной работы и матрице не подходит.
       # Безопасный режим у расширений снимается сразу: иначе YAxUnit
       # не сможет писать отчет на диск.
       - name: ИБ и расширения
         run: |
           set -euo pipefail
-          export PATH="${ONEC_BIN}:${GITHUB_WORKSPACE}/oscript_modules/bin:$PATH"
-          vrunner init-dev --src src/cf --settings env.json --ibcmd --v8version "$ONEC_VERSION_MASK"
-          vrunner compileext src/cfe/package-manager package-manager --updatedb --settings env.json --ibcmd --v8version "$ONEC_VERSION_MASK"
-          vrunner compileext tests/cfe/yaxunit YAXUNIT --updatedb --settings env.json --ibcmd --v8version "$ONEC_VERSION_MASK"
-          vrunner compileext tests/cfe/yaxunit-tests YAXUNIT-tests --updatedb --settings env.json --ibcmd --v8version "$ONEC_VERSION_MASK"
+          vrunner init-dev --src src/cf --settings env.json --ibcmd --v8version "$ONEC_VERSION"
+          vrunner compileext src/cfe/package-manager package-manager --updatedb --settings env.json --ibcmd --v8version "$ONEC_VERSION"
+          vrunner compileext tests/cfe/yaxunit YAXUNIT --updatedb --settings env.json --ibcmd --v8version "$ONEC_VERSION"
+          vrunner compileext tests/cfe/yaxunit-tests YAXUNIT-tests --updatedb --settings env.json --ibcmd --v8version "$ONEC_VERSION"
           for ext in package-manager YAXUNIT YAXUNIT-tests; do
             ibcmd infobase config extension update --db-path="$GITHUB_WORKSPACE/build/ib" \
               --name="$ext" --safe-mode=no --unsafe-action-protection=no
@@ -81,18 +87,30 @@ jobs:
       - name: YAxUnit
         run: |
           set -euo pipefail
-          export PATH="${ONEC_BIN}:$PATH"
           mkdir -p build/out/yaxunit
-          ibsrv --db-path="$GITHUB_WORKSPACE/build/ib" --port=8314 --disable-direct-gate &
+          env --default-signal=INT ibsrv --db-path="$GITHUB_WORKSPACE/build/ib" --port=8314 --disable-direct-gate &
           IBSRV_PID=$!
-          # Дождаться завершения обязательно: следующим шагам ibcmd нужна
-          # исключительная блокировка базы.
-          trap 'kill "$IBSRV_PID" 2>/dev/null || true; wait "$IBSRV_PID" 2>/dev/null || true' EXIT
-          for i in $(seq 1 30); do
-            curl -s http://127.0.0.1:8314/ >/dev/null 2>&1 && break
+          # После сообщения об остановке ibsrv иногда ещё держит базу.
+          # Сначала посылаем Ctrl+C, затем даём время освободить её для ibcmd.
+          stop_server() {
+            for signal in INT TERM KILL; do
+              kill -s "$signal" "$IBSRV_PID" 2>/dev/null || break
+              if timeout 20s tail --pid="$IBSRV_PID" -f /dev/null; then break; fi
+              echo "ibsrv не завершился после $signal"
+            done
+            if kill -0 "$IBSRV_PID" 2>/dev/null; then
+              echo "::error::Не удалось остановить ibsrv"
+              exit 1
+            fi
+            wait "$IBSRV_PID" 2>/dev/null || true
+          }
+          trap stop_server EXIT
+          for _ in {1..30}; do
+            curl -s --max-time 5 http://127.0.0.1:8314/ >/dev/null 2>&1 && break
             sleep 2
           done
-          xvfb-run -a 1cv8c /WS http://127.0.0.1:8314 \
+          curl -sS --max-time 10 http://127.0.0.1:8314/ >/dev/null
+          timeout --kill-after=15s 10m xvfb-run -a 1cv8c /WS http://127.0.0.1:8314 \
             /C"RunUnitTests=./tools/yaxunit.json" /Lru \
             /DisableStartupDialogs /DisableStartupMessages /DisableUnrecoverableErrorMessage \
             /Out build/out/yaxunit/client.log || true
@@ -132,7 +150,7 @@ jobs:
             exit 1
           fi
           echo "Наборы в отчете:"
-          grep -o 'testsuite name="[^"]*" tests="[0-9]*"' "$report" || true
+          grep -oE '<testsuite [^>]*' "$report" || true
 
       # Синтакс-контроль Конфигуратором в CI невозможен: 1cv8 без лицензии
       # не работает. Метаданные проверяет ibcmd, синтаксис модулей в обоих
@@ -141,7 +159,6 @@ jobs:
       - name: Проверка метаданных
         run: |
           set -euo pipefail
-          export PATH="${ONEC_BIN}:$PATH"
           ibcmd config check --db-path="$GITHUB_WORKSPACE/build/ib"
           ibcmd config check --db-path="$GITHUB_WORKSPACE/build/ib" --extension=package-manager
           ibcmd config check --db-path="$GITHUB_WORKSPACE/build/ib" --extension=YAXUNIT-tests
@@ -150,19 +167,18 @@ jobs:
         if: matrix.build
         run: |
           set -euo pipefail
-          export PATH="${ONEC_BIN}:${GITHUB_WORKSPACE}/oscript_modules/bin:$PATH"
           mkdir -p build/out/cfe
-          vrunner compileexttocfe --ibcmd --settings env.json --v8version "$ONEC_VERSION_MASK" \
+          vrunner compileexttocfe --ibcmd --settings env.json --v8version "$ONEC_VERSION" \
             --src src/cfe/package-manager \
             --out build/out/cfe/package-manager.cfe
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: yaxunit-${{ matrix.id }}
           path: build/out/yaxunit/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.build
         with:
           name: package
