@@ -18,6 +18,7 @@ permissions:
 
 jobs:
   test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Проверки на ${{ matrix.title }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -30,6 +31,9 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
       env:
         ONEC_NEST_AS_OWNER: '0'
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -47,7 +51,18 @@ jobs:
             build: false
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Проверить версию платформы и vanessa-runner
+        env:
+          REQUESTED: ${{ matrix.platform }}
+        run: |
+          [[ $ONEC_VERSION == "$REQUESTED" || $ONEC_VERSION == "$REQUESTED".* ]]
+          ibcmd --version
+          vrunner version | grep '^2\.'
+
 
       # Версию платформы задаёт образ: в env.json она зафиксирована
       # для локальной работы и матрице не подходит.
@@ -83,7 +98,8 @@ jobs:
             curl -s http://127.0.0.1:8314/ >/dev/null 2>&1 && break
             sleep 2
           done
-          xvfb-run -a 1cv8c /WS http://127.0.0.1:8314 \
+          curl -sS --max-time 10 http://127.0.0.1:8314/ >/dev/null
+          timeout 10m xvfb-run -a 1cv8c /WS http://127.0.0.1:8314 \
             /C"RunUnitTests=./tools/yaxunit.json" /Lru \
             /DisableStartupDialogs /DisableStartupMessages /DisableUnrecoverableErrorMessage \
             /Out build/out/yaxunit/client.log || true
@@ -145,13 +161,13 @@ jobs:
             --src src/cfe/package-manager \
             --out build/out/cfe/package-manager.cfe
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: yaxunit-${{ matrix.id }}
           path: build/out/yaxunit/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.build
         with:
           name: package
